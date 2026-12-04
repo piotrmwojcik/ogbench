@@ -45,6 +45,7 @@ def make_maze_env(loco_env_type, maze_env_type, *args, **kwargs):
             add_noise_to_goal=True,
             reward_task_id=None,
             use_oracle_rep=False,
+            teleport_predraw=False,
             *args,
             **kwargs,
         ):
@@ -63,6 +64,10 @@ def make_maze_env(loco_env_type, maze_env_type, *args, **kwargs):
                     single-task mode with the specified task ID. The task ID must be either a valid task ID or 0, where
                     0 means using the default task.
                 use_oracle_rep: Whether to use oracle goal representations.
+                teleport_predraw: Whether to draw the next teleport destination in advance (at reset and right after
+                    each teleport) instead of at the moment of entry. The destination distribution is unchanged; the
+                    pre-drawn value (`next_teleport_out_idx`) lets a data-collection policy peek at it, which is used
+                    to build confounded datasets. Not part of the observation.
                 *args: Additional arguments to pass to the parent locomotion environment.
                 **kwargs: Additional keyword arguments to pass to the parent locomotion environment.
             """
@@ -75,6 +80,8 @@ def make_maze_env(loco_env_type, maze_env_type, *args, **kwargs):
             self._add_noise_to_goal = add_noise_to_goal
             self._reward_task_id = reward_task_id
             self._use_oracle_rep = use_oracle_rep
+            self._teleport_predraw = teleport_predraw
+            self.next_teleport_out_idx = None
 
             assert ob_type in ['states', 'pixels']
             assert success_timing in ['pre', 'post']
@@ -423,6 +430,8 @@ def make_maze_env(loco_env_type, maze_env_type, *args, **kwargs):
             ob, info = super().reset(*args, **kwargs)
             self.set_goal(goal_xy=goal_xy)
             self.set_xy(init_xy)
+            if self._teleport_info is not None and self._teleport_predraw:
+                self._draw_next_teleport_out()
             ob = self.get_ob()
             info['goal'] = goal_ob
             if render_goal:
@@ -440,14 +449,20 @@ def make_maze_env(loco_env_type, maze_env_type, *args, **kwargs):
                 success = self.compute_success()
 
             if self._teleport_info is not None:
+                info['teleported'] = False
                 # Check if the agent is close to a inbound teleport.
                 for x, y in self._teleport_info['teleport_in_xys']:
                     if np.linalg.norm(self.get_xy() - np.array([x, y])) <= self._teleport_info['teleport_radius'] * 1.5:
                         # Teleport the agent to a random outbound teleport.
-                        teleport_out_xy = self._teleport_info['teleport_out_xys'][
-                            np.random.randint(len(self._teleport_info['teleport_out_xys']))
-                        ]
+                        if self._teleport_predraw:
+                            out_idx = self.next_teleport_out_idx
+                            self._draw_next_teleport_out()
+                        else:
+                            out_idx = np.random.randint(len(self._teleport_info['teleport_out_xys']))
+                        teleport_out_xy = self._teleport_info['teleport_out_xys'][out_idx]
                         self.set_xy(np.array(teleport_out_xy))
+                        info['teleported'] = True
+                        info['teleport_out_idx'] = out_idx
                         break
 
             if success:
@@ -499,6 +514,10 @@ def make_maze_env(loco_env_type, maze_env_type, *args, **kwargs):
                 self.cur_goal_xy = goal_xy
             if self._ob_type == 'states':
                 self.model.geom('target').pos[:2] = goal_xy
+
+        def _draw_next_teleport_out(self):
+            """Draw the destination of the next teleport (uniform over the outbound teleports)."""
+            self.next_teleport_out_idx = np.random.randint(len(self._teleport_info['teleport_out_xys']))
 
         def get_oracle_subgoal(self, start_xy, goal_xy):
             """Get the oracle subgoal for the agent.

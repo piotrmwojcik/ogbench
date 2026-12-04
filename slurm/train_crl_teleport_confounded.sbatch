@@ -11,7 +11,8 @@
 #
 # Submit from the repository root:
 #   mkdir -p logs && sbatch slurm/train_crl_teleport_confounded.sbatch
-#   PEEK_PROB=0.9 SEEDS="0 1 2 3" sbatch slurm/train_crl_teleport_confounded.sbatch
+#   sbatch --export=ALL,PEEK_PROB=0.9,SEEDS="0 1 2 3" slurm/train_crl_teleport_confounded.sbatch
+# Pass settings with --export: on Snellius, variables set in front of sbatch do not reach the job.
 #
 # One-time setup: see slurm/train_crl_teleport.sbatch.
 #SBATCH --job-name=ogbench-crl-teleport-confounded

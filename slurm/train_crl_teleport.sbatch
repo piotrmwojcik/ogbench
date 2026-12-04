@@ -4,7 +4,9 @@
 #
 # Submit from the repository root:
 #   mkdir -p logs && sbatch slurm/train_crl_teleport.sbatch
-#   SEEDS="4 5 6 7" sbatch slurm/train_crl_teleport.sbatch
+#   sbatch --export=ALL,SEEDS="4 5 6 7" slurm/train_crl_teleport.sbatch
+# Pass settings (SEEDS, OGBENCH_DIR, OGBENCH_VENV, WANDB_MODE) with --export: on Snellius, variables set in
+# front of sbatch do not reach the job.
 #
 # One-time setup on the cluster (the editable install matters: impls/requirements.txt would install the PyPI
 # ogbench, which lacks this fork's changes):

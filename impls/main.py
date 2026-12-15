@@ -13,6 +13,7 @@ from absl import app, flags
 from agents import agents
 from ml_collections import config_flags
 from utils.datasets import Dataset, GCDataset, HGCDataset
+from utils.delphic import DelphicGCDataset, build_eval_set, delphic_metrics
 from utils.env_utils import make_env_and_datasets
 from utils.evaluation import evaluate
 from utils.flax_utils import restore_agent, save_agent
@@ -35,6 +36,8 @@ flags.DEFINE_integer('train_steps', 1000000, 'Number of training steps.')
 flags.DEFINE_integer('log_interval', 5000, 'Logging interval.')
 flags.DEFINE_integer('eval_interval', 100000, 'Evaluation interval.')
 flags.DEFINE_integer('save_interval', 1000000, 'Saving interval.')
+flags.DEFINE_integer('delphic_interval', 1000, 'Delphic-uncertainty logging interval (delphic_crl only).')
+flags.DEFINE_integer('delphic_eval_size', 256, 'Fixed evaluation tuples per subset for delphic monitoring.')
 
 flags.DEFINE_integer('eval_tasks', None, 'Number of tasks to evaluate (None for all).')
 flags.DEFINE_string(
@@ -271,6 +274,7 @@ def main(_):
     dataset_class = {
         'GCDataset': GCDataset,
         'HGCDataset': HGCDataset,
+        'DelphicGCDataset': DelphicGCDataset,
     }[config['dataset_class']]
     train_dataset = dataset_class(Dataset.create(**train_dataset), config)
     if val_dataset is not None:
@@ -321,6 +325,12 @@ def main(_):
     eval_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'eval.csv'))
     first_time = time.time()
     last_time = time.time()
+    delphic_eval = None
+    if hasattr(agent, 'delphic_scores'):
+        # Fixed tuples (from the validation data if there is any), so changes reflect learning, not resampling.
+        delphic_eval = build_eval_set(val_dataset or train_dataset, env, per_subset=FLAGS.delphic_eval_size)
+        delphic_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'delphic.csv'))
+        print('Delphic evaluation set:', {k: int(v.sum()) for k, v in delphic_eval[1].items()}, flush=True)
     for i in tqdm.tqdm(range(1, FLAGS.train_steps + 1), smoothing=0.1, dynamic_ncols=True):
         # Update agent.
         batch = train_dataset.sample(config['batch_size'])
@@ -339,6 +349,12 @@ def main(_):
             wandb.log(train_metrics, step=i)
             train_logger.log(train_metrics, step=i)
 
+        # Delphic uncertainty on the fixed evaluation set.
+        if delphic_eval is not None and (i == 1 or i % FLAGS.delphic_interval == 0):
+            delphic_logs = delphic_metrics(agent, *delphic_eval)
+            wandb.log(delphic_logs, step=i)
+            delphic_logger.log(delphic_logs, step=i)
+
         # Evaluate agent.
         if i == 1 or i % FLAGS.eval_interval == 0:
             eval_metrics = run_evaluation(agent, env, config)
@@ -351,6 +367,8 @@ def main(_):
 
     train_logger.close()
     eval_logger.close()
+    if delphic_eval is not None:
+        delphic_logger.close()
 
     if FLAGS.online_steps > 0:
         run_online(agent, env, train_dataset, val_dataset, config, step_offset=FLAGS.train_steps)

@@ -1,4 +1,5 @@
 from agents.crl import CRLAgent
+from agents.delphic_crl import DelphicCRLAgent
 from agents.gcbc import GCBCAgent
 from agents.gciql import GCIQLAgent
 from agents.gcivl import GCIVLAgent
@@ -8,6 +9,7 @@ from agents.sac import SACAgent
 
 agents = dict(
     crl=CRLAgent,
+    delphic_crl=DelphicCRLAgent,
     gcbc=GCBCAgent,
     gciql=GCIQLAgent,
     gcivl=GCIVLAgent,

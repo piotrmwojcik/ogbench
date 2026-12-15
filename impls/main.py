@@ -37,6 +37,12 @@ flags.DEFINE_integer('eval_interval', 100000, 'Evaluation interval.')
 flags.DEFINE_integer('save_interval', 1000000, 'Saving interval.')
 
 flags.DEFINE_integer('eval_tasks', None, 'Number of tasks to evaluate (None for all).')
+flags.DEFINE_string(
+    'eval_epochs',
+    None,
+    'Evaluation only (--train_steps=0 and --online_steps=0, with --restore_path): comma-separated checkpoint steps to '
+    'evaluate, each logged to eval.csv at its step. Default: --restore_epoch.',
+)
 flags.DEFINE_enum(
     'eval_task_set',
     'official',
@@ -286,6 +292,25 @@ def main(_):
         example_batch['actions'],
         config,
     )
+
+    if FLAGS.train_steps == 0 and FLAGS.online_steps == 0:
+        # Evaluation only: evaluate saved checkpoints without training them.
+        assert FLAGS.restore_path is not None, 'Evaluation only (no training steps) needs --restore_path.'
+        if FLAGS.eval_epochs:
+            epochs = sorted(int(epoch) for epoch in FLAGS.eval_epochs.split(','))
+        else:
+            assert FLAGS.restore_epoch is not None, 'Evaluation only needs --restore_epoch or --eval_epochs.'
+            epochs = [FLAGS.restore_epoch]
+        eval_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'eval.csv'))
+        for epoch in epochs:
+            agent = restore_agent(agent, FLAGS.restore_path, epoch)
+            eval_metrics = run_evaluation(agent, env, config)
+            wandb.log(eval_metrics, step=epoch)
+            eval_logger.log(eval_metrics, step=epoch)
+            overall = eval_metrics['evaluation/overall_success']
+            print(f'Evaluated step {epoch}: overall success {overall:.3f}', flush=True)
+        eval_logger.close()
+        return
 
     # Restore agent.
     if FLAGS.restore_path is not None:

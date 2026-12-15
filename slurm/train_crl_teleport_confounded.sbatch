@@ -40,6 +40,7 @@ export MUJOCO_GL=egl
 export PYTHONUNBUFFERED=1
 export WANDB_MODE="${WANDB_MODE:-online}"
 export WANDB_BASE_URL="${WANDB_BASE_URL:-https://api.forge.coreweave.com}"
+source "$OGBENCH_DIR/slurm/wandb_login.sh"  # Fails the job early if WANDB_MODE=online and no key works.
 # wandb writes into tempfile.mkdtemp(); keep it on disk so offline runs survive the job.
 export TMPDIR="$OGBENCH_DIR/impls/exp/tmp/${SLURM_JOB_ID:-local}"
 mkdir -p "$TMPDIR"
@@ -57,8 +58,22 @@ echo "CRL confounded teleport, peek_prob=$PEEK_PROB, data seed $GEN_SEED, seeds:
 
 # ---- Step 1: generate the confounded dataset (once per PEEK_PROB and GEN_SEED) ----
 mkdir -p "$DATA_DIR"
+# Lock across nodes: mkdir is atomic on the shared file system (flock is not honoured across GPFS nodes). The lock
+# records its job; a lock whose job is no longer in the queue is stale and is taken over.
+LOCK="$DATA_DIR/.generating"
+until mkdir "$LOCK" 2>/dev/null; do
+  owner="$(cat "$LOCK/job" 2>/dev/null || true)"
+  if [[ -n "$owner" ]] && ! squeue -h -j "$owner" 2>/dev/null | grep -q .; then
+    echo "Removing stale generation lock of job $owner."
+    rm -rf "$LOCK"
+    continue
+  fi
+  echo "Job ${owner:-?} is generating this dataset; waiting."
+  sleep 60
+done
+echo "${SLURM_JOB_ID:-local}" >"$LOCK/job"
+trap 'rm -rf "$LOCK"' EXIT
 (
-  flock 9
   if [[ -f "$DATA_DIR/antmaze-teleport-navigate-v0-val.npz" ]]; then
     echo "Dataset exists in $DATA_DIR, skipping generation."
   else
@@ -80,7 +95,9 @@ mkdir -p "$DATA_DIR"
       --peek_prob="$PEEK_PROB" \
       --seed="$GEN_SEED"
   fi
-) 9>"$DATA_DIR/.lock"
+)
+rm -rf "$LOCK"
+trap - EXIT
 
 # ---- Step 2: train CRL on it; evaluation uses the original environment ----
 export XLA_PYTHON_CLIENT_MEM_FRACTION=0.2  # Each run shares the GPU with the others.

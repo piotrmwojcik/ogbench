@@ -5,8 +5,8 @@
 # Submit from the repository root:
 #   mkdir -p logs && sbatch slurm/train_crl_teleport.sbatch
 #   sbatch --export=ALL,SEEDS="4 5 6 7" slurm/train_crl_teleport.sbatch
-# Pass settings (SEEDS, OGBENCH_DIR, OGBENCH_VENV, WANDB_MODE) with --export: on Snellius, variables set in
-# front of sbatch do not reach the job.
+# Pass settings (SEEDS, OGBENCH_DIR, OGBENCH_VENV, WANDB_MODE, WANDB_API_KEY_FILE) with --export: on Snellius,
+# variables set in front of sbatch do not reach the job. W&B login: see slurm/wandb_login.sh.
 #
 # One-time setup on the cluster (the editable install matters: impls/requirements.txt would install the PyPI
 # ogbench, which lacks this fork's changes):
@@ -38,6 +38,7 @@ export MUJOCO_GL=egl
 export PYTHONUNBUFFERED=1
 export WANDB_MODE="${WANDB_MODE:-online}"
 export WANDB_BASE_URL="${WANDB_BASE_URL:-https://api.forge.coreweave.com}"
+source "$OGBENCH_DIR/slurm/wandb_login.sh"  # Fails the job early if WANDB_MODE=online and no key works.
 # Each run shares the GPU with the others.
 export XLA_PYTHON_CLIENT_MEM_FRACTION=0.2
 # wandb writes into tempfile.mkdtemp(); keep it on disk so offline runs survive the job.

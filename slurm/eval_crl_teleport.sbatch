@@ -45,6 +45,7 @@ export MUJOCO_GL=egl
 export PYTHONUNBUFFERED=1
 export WANDB_MODE="${WANDB_MODE:-online}"
 export WANDB_BASE_URL="${WANDB_BASE_URL:-https://api.forge.coreweave.com}"
+source "$OGBENCH_DIR/slurm/wandb_login.sh"  # Fails the job early if WANDB_MODE=online and no key works.
 # Several evaluations share the GPU; each takes memory as it needs it instead of a fixed share.
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 # wandb writes into tempfile.mkdtemp(); keep it on disk so offline runs survive the job.

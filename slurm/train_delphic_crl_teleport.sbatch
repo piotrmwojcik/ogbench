@@ -1,7 +1,8 @@
 #!/bin/bash
 # Delphic CRL (agents/delphic_crl.py) on antmaze-teleport-navigate: CRL with an unconfounded and a confounded possible
 # world, logging delphic uncertainty on a fixed evaluation set every DELPHIC_INTERVAL updates (delphic.csv, wandb
-# delphic/*, world/*). The actor is trained as in CRL. Runs the seeds in SEEDS side by side on one GPU.
+# delphic/*, world/*) and heatmaps of it over the maze every HEATMAP_INTERVAL updates (heatmaps/*.png, wandb
+# delphic/heatmap). The actor is trained as in CRL. Runs the seeds in SEEDS side by side on one GPU.
 #
 # DATA=confounded (default) trains on the peeking-expert dataset that slurm/train_crl_teleport_confounded.sbatch
 # generated (data_confounded/peek${PEEK_PROB}_gen${GEN_SEED}); run that job first if it does not exist. DATA=official
@@ -23,6 +24,7 @@
 #   TRAIN_STEPS       default 1000000
 #   EVAL_TASK_SET     official, shortcut or all (default all: the 5 official and 5 shortcut tasks)
 #   DELPHIC_INTERVAL  default 1000
+#   HEATMAP_INTERVAL  default 50000 (0: no heatmaps); goals of their fixed-goal rows: HEATMAP_GOALS (task2,shortcut3)
 #   MEM_FRACTION      GPU memory share per seed (default 0.2)
 #
 # One-time setup: see slurm/train_crl_teleport.sbatch.
@@ -68,6 +70,8 @@ PRESET="${PRESET:-crl}"
 TRAIN_STEPS="${TRAIN_STEPS:-1000000}"
 EVAL_TASK_SET="${EVAL_TASK_SET:-all}"
 DELPHIC_INTERVAL="${DELPHIC_INTERVAL:-1000}"
+HEATMAP_INTERVAL="${HEATMAP_INTERVAL:-50000}"
+HEATMAP_GOALS="${HEATMAP_GOALS:-task2,shortcut3}"
 read -r -a extra_args <<<"${AGENT_ARGS:-}"
 
 case "$DATA" in
@@ -126,6 +130,8 @@ for seed in $SEEDS; do
     --eval_episodes=50 \
     --eval_task_set="$EVAL_TASK_SET" \
     --delphic_interval="$DELPHIC_INTERVAL" \
+    --heatmap_interval="$HEATMAP_INTERVAL" \
+    --heatmap_goals="$HEATMAP_GOALS" \
     --save_interval=100000 \
     --run_group="$RUN_GROUP" \
     --seed="$seed" \

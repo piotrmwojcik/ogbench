@@ -14,6 +14,7 @@ from agents import agents
 from ml_collections import config_flags
 from utils.datasets import Dataset, GCDataset, HGCDataset
 from utils.delphic import DelphicGCDataset, build_eval_set, delphic_metrics
+from utils.delphic_heatmap import HeatmapSet, MazeLayout, make_figure
 from utils.env_utils import make_env_and_datasets
 from utils.evaluation import evaluate
 from utils.flax_utils import restore_agent, save_agent
@@ -38,6 +39,12 @@ flags.DEFINE_integer('eval_interval', 100000, 'Evaluation interval.')
 flags.DEFINE_integer('save_interval', 1000000, 'Saving interval.')
 flags.DEFINE_integer('delphic_interval', 1000, 'Delphic-uncertainty logging interval (delphic_crl only).')
 flags.DEFINE_integer('delphic_eval_size', 256, 'Fixed evaluation tuples per subset for delphic monitoring.')
+flags.DEFINE_integer(
+    'heatmap_interval', 50000, 'Interval of the delphic disagreement heatmaps over the maze (delphic_crl on locomaze '
+    'only; also at the last step), logged to W&B as delphic/heatmap and saved in heatmaps/. 0 disables them.'
+)
+flags.DEFINE_string('heatmap_goals', 'task2,shortcut3', 'Goal tasks of the fixed-goal heatmap rows (comma-separated).')
+flags.DEFINE_integer('heatmap_states', 30000, 'Validation states binned in the heatmaps.')
 
 flags.DEFINE_integer('eval_tasks', None, 'Number of tasks to evaluate (None for all).')
 flags.DEFINE_string(
@@ -84,6 +91,22 @@ def eval_env_kwargs():
     """Environment keyword arguments for the evaluation task set (none for the official tasks, so that environments
     without task sets still work)."""
     return {} if FLAGS.eval_task_set == 'official' else dict(task_set=FLAGS.eval_task_set)
+
+
+def log_heatmaps(agent, heatmaps, config, step, logger):
+    """Compute the delphic heatmaps, save the figure in <save_dir>/heatmaps/, log it and its summaries to W&B."""
+    import matplotlib.pyplot as plt
+
+    start = time.time()
+    values = heatmaps.compute(agent)
+    fig = make_figure(heatmaps, values, config['world_types'], title=f'{FLAGS.run_group}, step {step}: ')
+    path = os.path.join(FLAGS.save_dir, 'heatmaps', f'delphic_heatmap_{step}.png')
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    summary = {f'delphic_heatmap/{k}': v for k, v in heatmaps.summary(values).items()}
+    summary['delphic_heatmap/seconds'] = time.time() - start
+    wandb.log({'delphic/heatmap': wandb.Image(path), **summary}, step=step)
+    logger.log(summary, step=step)
 
 
 def run_evaluation(agent, env, config):
@@ -331,6 +354,15 @@ def main(_):
         delphic_eval = build_eval_set(val_dataset or train_dataset, env, per_subset=FLAGS.delphic_eval_size)
         delphic_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'delphic.csv'))
         print('Delphic evaluation set:', {k: int(v.sum()) for k, v in delphic_eval[1].items()}, flush=True)
+    heatmaps = None
+    if delphic_eval is not None and FLAGS.heatmap_interval > 0:
+        if hasattr(env.unwrapped, 'maze_map'):
+            goals = [g for g in FLAGS.heatmap_goals.split(',') if g]
+            heatmaps = HeatmapSet(val_dataset or train_dataset, MazeLayout(env), goals, FLAGS.heatmap_states)
+            heatmap_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'heatmap.csv'))
+            os.makedirs(os.path.join(FLAGS.save_dir, 'heatmaps'), exist_ok=True)
+        else:
+            print('Delphic heatmaps need a maze environment; not logging them.', flush=True)
     for i in tqdm.tqdm(range(1, FLAGS.train_steps + 1), smoothing=0.1, dynamic_ncols=True):
         # Update agent.
         batch = train_dataset.sample(config['batch_size'])
@@ -355,6 +387,10 @@ def main(_):
             wandb.log(delphic_logs, step=i)
             delphic_logger.log(delphic_logs, step=i)
 
+        # Delphic disagreement over the maze.
+        if heatmaps is not None and (i % FLAGS.heatmap_interval == 0 or i == FLAGS.train_steps):
+            log_heatmaps(agent, heatmaps, config, i, heatmap_logger)
+
         # Evaluate agent.
         if i == 1 or i % FLAGS.eval_interval == 0:
             eval_metrics = run_evaluation(agent, env, config)
@@ -369,6 +405,8 @@ def main(_):
     eval_logger.close()
     if delphic_eval is not None:
         delphic_logger.close()
+    if heatmaps is not None:
+        heatmap_logger.close()
 
     if FLAGS.online_steps > 0:
         run_online(agent, env, train_dataset, val_dataset, config, step_offset=FLAGS.train_steps)

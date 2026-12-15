@@ -2,10 +2,11 @@ import json
 import os
 import random
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 
 import jax
 import numpy as np
+import ogbench
 import tqdm
 import wandb
 from absl import app, flags
@@ -16,6 +17,7 @@ from utils.env_utils import make_env_and_datasets
 from utils.evaluation import evaluate
 from utils.flax_utils import restore_agent, save_agent
 from utils.log_utils import CsvLogger, get_exp_name, get_flag_dict, get_wandb_video, setup_wandb
+from utils.online import EpisodeCollector, OnlineBuffer, concat_batches, teleport_events, teleport_stats
 
 FLAGS = flags.FLAGS
 
@@ -35,6 +37,13 @@ flags.DEFINE_integer('eval_interval', 100000, 'Evaluation interval.')
 flags.DEFINE_integer('save_interval', 1000000, 'Saving interval.')
 
 flags.DEFINE_integer('eval_tasks', None, 'Number of tasks to evaluate (None for all).')
+flags.DEFINE_enum(
+    'eval_task_set',
+    'official',
+    ['official', 'shortcut', 'all'],
+    "Evaluation tasks: the benchmark's ('official'), or for teleport mazes the extra tasks where only an expert that "
+    "knows the teleport destination would enter a black hole ('shortcut', named shortcut1-5), or both ('all').",
+)
 flags.DEFINE_integer('eval_episodes', 20, 'Number of episodes for each task.')
 flags.DEFINE_float('eval_temperature', 0, 'Actor temperature for evaluation.')
 flags.DEFINE_float('eval_gaussian', None, 'Action Gaussian noise for evaluation.')
@@ -42,7 +51,198 @@ flags.DEFINE_integer('video_episodes', 1, 'Number of video episodes for each tas
 flags.DEFINE_integer('video_frame_skip', 3, 'Frame skip for videos.')
 flags.DEFINE_integer('eval_on_cpu', 1, 'Whether to evaluate on CPU.')
 
+# Online phase (offline-to-online fine-tuning). It runs after the train_steps offline steps; use --train_steps=0 with
+# --restore_path/--restore_epoch to fine-tune a saved offline agent, or without a restore path to train online from
+# scratch.
+flags.DEFINE_integer('online_steps', 0, 'Number of online environment steps after offline training (0: none).')
+flags.DEFINE_float(
+    'online_ratio',
+    None,
+    'Fraction of each batch drawn from the online data once there is some. None: in proportion to the number of '
+    'online and offline transitions (uniform over all data).',
+)
+flags.DEFINE_integer('online_offline_data', 1, 'Whether batches in the online phase also use the offline dataset.')
+flags.DEFINE_float('online_noise', 0.2, 'Standard deviation of the Gaussian noise added to the actor mean online.')
+flags.DEFINE_string(
+    'online_goals', 'random', "Commanded goals online: 'random' (as in the datasets) or 'tasks' (--eval_task_set)."
+)
+flags.DEFINE_integer('online_utd', 1, 'Gradient updates per online environment step.')
+
 config_flags.DEFINE_config_file('agent', 'agents/gciql.py', lock_config=False)
+
+
+def eval_env_kwargs():
+    """Environment keyword arguments for the evaluation task set (none for the official tasks, so that environments
+    without task sets still work)."""
+    return {} if FLAGS.eval_task_set == 'official' else dict(task_set=FLAGS.eval_task_set)
+
+
+def run_evaluation(agent, env, config):
+    """Evaluate on all tasks. For teleport mazes, also record per task how often episodes entered each black hole and
+    where they landed."""
+    if FLAGS.eval_on_cpu:
+        eval_agent = jax.device_put(agent, device=jax.devices('cpu')[0])
+    else:
+        eval_agent = agent
+    renders = []
+    eval_metrics = {}
+    overall_metrics = defaultdict(list)
+    task_infos = env.unwrapped.task_infos if hasattr(env.unwrapped, 'task_infos') else env.task_infos
+    num_tasks = FLAGS.eval_tasks if FLAGS.eval_tasks is not None else len(task_infos)
+    has_teleports = getattr(env.unwrapped, '_teleport_info', None) is not None
+    for task_id in tqdm.trange(1, num_tasks + 1):
+        task_name = task_infos[task_id - 1]['task_name']
+        eval_info, trajs, cur_renders = evaluate(
+            agent=eval_agent,
+            env=env,
+            task_id=task_id,
+            config=config,
+            num_eval_episodes=FLAGS.eval_episodes,
+            num_video_episodes=FLAGS.video_episodes,
+            video_frame_skip=FLAGS.video_frame_skip,
+            eval_temperature=FLAGS.eval_temperature,
+            eval_gaussian=FLAGS.eval_gaussian,
+        )
+        renders.extend(cur_renders)
+        metric_names = ['success']
+        eval_metrics.update({f'evaluation/{task_name}_{k}': v for k, v in eval_info.items() if k in metric_names})
+        for k, v in eval_info.items():
+            if k in metric_names:
+                overall_metrics[k].append(v)
+        if has_teleports:
+            events = [
+                teleport_events(env, [np.asarray(o)[:2] for o in traj['next_observation']], traj['info'])
+                for traj in trajs
+            ]
+            eval_metrics.update({f'evaluation/{task_name}_{k}': v for k, v in teleport_stats(events).items()})
+    for k, v in overall_metrics.items():
+        eval_metrics[f'evaluation/overall_{k}'] = np.mean(v)
+
+    if FLAGS.video_episodes > 0:
+        video = get_wandb_video(renders=renders, n_cols=num_tasks)
+        eval_metrics['video'] = video
+    return eval_metrics
+
+
+def run_online(agent, env, train_dataset, val_dataset, config, step_offset):
+    """Online phase: collect episodes with the current actor and keep training on online (and offline) data.
+
+    Logs training metrics to train_online.csv, one row per collected episode to online_episodes.csv, and evaluations
+    to eval.csv. Steps in all logs continue from the offline phase (step_offset + online step).
+    """
+    assert config['frame_stack'] is None, 'The online phase does not support frame stacking.'
+    assert config['dataset_class'] == 'GCDataset', 'The online phase supports GCDataset agents only.'
+    assert FLAGS.online_ratio is None or 0.0 <= FLAGS.online_ratio <= 1.0
+
+    online_env = ogbench.make_env_and_datasets(FLAGS.env_name, env_only=True, **eval_env_kwargs())
+    offline_data = train_dataset.dataset
+    ob_dim = offline_data['observations'].shape[-1]
+    action_dim = offline_data['actions'].shape[-1]
+    num_offline = len(offline_data.valid_idxs) if hasattr(offline_data, 'valid_idxs') else offline_data.size
+    # Each episode of T steps takes T + 1 rows, so 2 rows per step always suffice.
+    online_buffer = OnlineBuffer(ob_dim, action_dim, capacity=2 * FLAGS.online_steps + 2, config=config)
+
+    act_key = jax.random.PRNGKey(FLAGS.seed)  # Unused: the collector acts with the actor mean (temperature 0).
+
+    def actor_fn(observations, goals, temperature):
+        return agent.sample_actions(observations=observations, goals=goals, seed=act_key, temperature=temperature)
+
+    collector = EpisodeCollector(online_env, actor_fn, noise=FLAGS.online_noise, goal_mode=FLAGS.online_goals)
+
+    train_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'train_online.csv'))
+    episode_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'online_episodes.csv'))
+    eval_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'eval_online.csv'))
+    recent_episodes = deque(maxlen=100)
+    batch_size = config['batch_size']
+    update_info = {}
+    num_updates = 0
+    first_time = last_time = time.time()
+
+    def log_eval(step):
+        eval_metrics = run_evaluation(agent, env, config)
+        wandb.log(eval_metrics, step=step)
+        eval_logger.log(eval_metrics, step=step)
+
+    if FLAGS.train_steps == 0 or FLAGS.train_steps % FLAGS.eval_interval != 0:
+        log_eval(step_offset)  # Starting point of the online phase (otherwise the offline phase just evaluated it).
+
+    for i in tqdm.tqdm(range(1, FLAGS.online_steps + 1), smoothing=0.1, dynamic_ncols=True):
+        # Collect one environment step.
+        episode = collector.step()
+        if episode is not None:
+            online_buffer.add_episode(episode['observations'], episode['actions'])
+            recent_episodes.append(episode)
+            row = dict(
+                length=episode['length'],
+                success=episode['success'],
+                init_ij=f'{episode["init_ij"][0]}_{episode["init_ij"][1]}',
+                goal_ij=f'{episode["goal_ij"][0]}_{episode["goal_ij"][1]}',
+                num_teleports=len(episode['teleports']),
+                teleports=';'.join(f'b{b}>w{w}' for b, w in episode['teleports']),
+            )
+            episode_logger.log(row, step=step_offset + i)
+
+        # Mix online and offline data in each batch (the batch size stays fixed, so nothing recompiles).
+        num_online = online_buffer.num_transitions
+        if num_online == 0:
+            num_online_batch = 0
+        elif not FLAGS.online_offline_data:
+            num_online_batch = batch_size
+        elif FLAGS.online_ratio is None:
+            num_online_batch = int(round(batch_size * num_online / (num_online + num_offline)))
+        else:
+            num_online_batch = int(round(batch_size * FLAGS.online_ratio))
+        num_offline_batch = batch_size - num_online_batch if FLAGS.online_offline_data else 0
+
+        if num_online_batch + num_offline_batch > 0:
+            for _ in range(FLAGS.online_utd):
+                batch = concat_batches(
+                    [
+                        train_dataset.sample(num_offline_batch) if num_offline_batch > 0 else None,
+                        online_buffer.sample(num_online_batch) if num_online_batch > 0 else None,
+                    ]
+                )
+                agent, update_info = agent.update(batch)
+                num_updates += 1
+
+        # Log metrics.
+        if i % FLAGS.log_interval == 0:
+            train_metrics = {f'training/{k}': v for k, v in update_info.items()}
+            if val_dataset is not None and num_updates > 0:
+                val_batch = val_dataset.sample(batch_size)
+                _, val_info = agent.total_loss(val_batch, grad_params=None)
+                train_metrics.update({f'validation/{k}': v for k, v in val_info.items()})
+            train_metrics['online/num_episodes'] = collector.num_episodes
+            train_metrics['online/num_transitions'] = num_online
+            train_metrics['online/batch_fraction'] = num_online_batch / batch_size
+            train_metrics['online/num_updates'] = num_updates
+            train_metrics['online/recent_success'] = (
+                np.mean([e['success'] for e in recent_episodes]) if recent_episodes else float('nan')
+            )
+            train_metrics['online/recent_length'] = (
+                np.mean([e['length'] for e in recent_episodes]) if recent_episodes else float('nan')
+            )
+            train_metrics.update(
+                {f'online/recent_{k}': v for k, v in teleport_stats([e['teleports'] for e in recent_episodes]).items()}
+            )
+            train_metrics['time/epoch_time'] = (time.time() - last_time) / FLAGS.log_interval
+            train_metrics['time/total_time'] = time.time() - first_time
+            last_time = time.time()
+            wandb.log(train_metrics, step=step_offset + i)
+            train_logger.log(train_metrics, step=step_offset + i)
+
+        # Evaluate agent.
+        if i % FLAGS.eval_interval == 0 or i == FLAGS.online_steps:
+            log_eval(step_offset + i)
+
+        # Save agent.
+        if i % FLAGS.save_interval == 0:
+            save_agent(agent, FLAGS.save_dir, step_offset + i)
+
+    train_logger.close()
+    episode_logger.close()
+    eval_logger.close()
+    return agent
 
 
 def main(_):
@@ -59,7 +259,7 @@ def main(_):
     # Set up environment and dataset.
     config = FLAGS.agent
     env, train_dataset, val_dataset = make_env_and_datasets(
-        FLAGS.env_name, frame_stack=config['frame_stack'], dataset_dir=FLAGS.dataset_dir
+        FLAGS.env_name, frame_stack=config['frame_stack'], dataset_dir=FLAGS.dataset_dir, **eval_env_kwargs()
     )
 
     dataset_class = {
@@ -116,43 +316,7 @@ def main(_):
 
         # Evaluate agent.
         if i == 1 or i % FLAGS.eval_interval == 0:
-            if FLAGS.eval_on_cpu:
-                eval_agent = jax.device_put(agent, device=jax.devices('cpu')[0])
-            else:
-                eval_agent = agent
-            renders = []
-            eval_metrics = {}
-            overall_metrics = defaultdict(list)
-            task_infos = env.unwrapped.task_infos if hasattr(env.unwrapped, 'task_infos') else env.task_infos
-            num_tasks = FLAGS.eval_tasks if FLAGS.eval_tasks is not None else len(task_infos)
-            for task_id in tqdm.trange(1, num_tasks + 1):
-                task_name = task_infos[task_id - 1]['task_name']
-                eval_info, trajs, cur_renders = evaluate(
-                    agent=eval_agent,
-                    env=env,
-                    task_id=task_id,
-                    config=config,
-                    num_eval_episodes=FLAGS.eval_episodes,
-                    num_video_episodes=FLAGS.video_episodes,
-                    video_frame_skip=FLAGS.video_frame_skip,
-                    eval_temperature=FLAGS.eval_temperature,
-                    eval_gaussian=FLAGS.eval_gaussian,
-                )
-                renders.extend(cur_renders)
-                metric_names = ['success']
-                eval_metrics.update(
-                    {f'evaluation/{task_name}_{k}': v for k, v in eval_info.items() if k in metric_names}
-                )
-                for k, v in eval_info.items():
-                    if k in metric_names:
-                        overall_metrics[k].append(v)
-            for k, v in overall_metrics.items():
-                eval_metrics[f'evaluation/overall_{k}'] = np.mean(v)
-
-            if FLAGS.video_episodes > 0:
-                video = get_wandb_video(renders=renders, n_cols=num_tasks)
-                eval_metrics['video'] = video
-
+            eval_metrics = run_evaluation(agent, env, config)
             wandb.log(eval_metrics, step=i)
             eval_logger.log(eval_metrics, step=i)
 
@@ -162,6 +326,9 @@ def main(_):
 
     train_logger.close()
     eval_logger.close()
+
+    if FLAGS.online_steps > 0:
+        run_online(agent, env, train_dataset, val_dataset, config, step_offset=FLAGS.train_steps)
 
 
 if __name__ == '__main__':

@@ -9,6 +9,23 @@ from ogbench.locomaze.ant import AntEnv
 from ogbench.locomaze.humanoid import HumanoidEnv
 from ogbench.locomaze.point import PointEnv
 
+# Extra evaluation tasks for the teleport maze (`task_set='shortcut'` or `'all'`), as (init_ij, goal_ij) pairs. In
+# each, the shortest walk to the goal stays away from both black holes, so an expert that cannot see the teleport
+# destination walks, but a black hole followed by a lucky landing is much shorter. A policy that learned to dive from
+# confounded data (an expert that knew the destination) pays for it here; walking is safe.
+#   shortcut1: walk 22 cells, or 6 via B1 (5, 1) -> W2 (6, 10)
+#   shortcut2: walk 20 cells, or 9 via B0 (4, 6) -> W1 (6, 1)
+#   shortcut3: walk 20 cells, or 11 via B0 (4, 6) -> W1 (6, 1)
+#   shortcut4: walk 12 cells, or 6 via B0 (4, 6) -> W2 (6, 10)
+#   shortcut5: walk 14 cells, or 4 via B1 (5, 1) -> W2 (6, 10)
+TELEPORT_SHORTCUT_TASKS = [
+    [(7, 4), (7, 10)],
+    [(7, 8), (7, 4)],
+    [(1, 10), (7, 4)],
+    [(1, 4), (7, 10)],
+    [(4, 1), (3, 10)],
+]
+
 
 def make_maze_env(loco_env_type, maze_env_type, *args, **kwargs):
     """Factory function for creating a maze environment.
@@ -46,6 +63,7 @@ def make_maze_env(loco_env_type, maze_env_type, *args, **kwargs):
             reward_task_id=None,
             use_oracle_rep=False,
             teleport_predraw=False,
+            task_set='official',
             *args,
             **kwargs,
         ):
@@ -68,6 +86,8 @@ def make_maze_env(loco_env_type, maze_env_type, *args, **kwargs):
                     each teleport) instead of at the moment of entry. The destination distribution is unchanged; the
                     pre-drawn value (`next_teleport_out_idx`) lets a data-collection policy peek at it, which is used
                     to build confounded datasets. Not part of the observation.
+                task_set: Evaluation tasks. 'official' (the benchmark's tasks), or, for the teleport maze only,
+                    'shortcut' (`TELEPORT_SHORTCUT_TASKS`, named shortcut1, shortcut2, ...) or 'all' (both).
                 *args: Additional arguments to pass to the parent locomotion environment.
                 **kwargs: Additional keyword arguments to pass to the parent locomotion environment.
             """
@@ -81,7 +101,11 @@ def make_maze_env(loco_env_type, maze_env_type, *args, **kwargs):
             self._reward_task_id = reward_task_id
             self._use_oracle_rep = use_oracle_rep
             self._teleport_predraw = teleport_predraw
+            self._task_set = task_set
             self.next_teleport_out_idx = None
+
+            assert task_set in ['official', 'shortcut', 'all']
+            assert task_set == 'official' or maze_type == 'teleport', 'Only the teleport maze has extra task sets.'
 
             assert ob_type in ['states', 'pixels']
             assert success_timing in ['pre', 'post']
@@ -353,11 +377,16 @@ def make_maze_env(loco_env_type, maze_env_type, *args, **kwargs):
             else:
                 raise ValueError(f'Unknown maze type: {self._maze_type}')
 
+            named_tasks = [(f'task{i + 1}', task) for i, task in enumerate(tasks)]
+            if self._task_set != 'official':
+                shortcut_tasks = [(f'shortcut{i + 1}', task) for i, task in enumerate(TELEPORT_SHORTCUT_TASKS)]
+                named_tasks = shortcut_tasks if self._task_set == 'shortcut' else named_tasks + shortcut_tasks
+
             self.task_infos = []
-            for i, task in enumerate(tasks):
+            for task_name, task in named_tasks:
                 self.task_infos.append(
                     dict(
-                        task_name=f'task{i + 1}',
+                        task_name=task_name,
                         init_ij=task[0],
                         init_xy=self.ij_to_xy(task[0]),
                         goal_ij=task[1],

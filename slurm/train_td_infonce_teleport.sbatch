@@ -21,7 +21,8 @@
 #   TRAIN_STEPS     default 1000000
 #   EVAL_TASK_SET   official, shortcut or all (default all)
 #   EVAL_INTERVAL   default 100000;  EVAL_EPISODES  default 50
-#   MEM_FRACTION    GPU memory share per run (default 0.9 divided by the number of runs)
+#   MEM_FRACTION    GPU memory share per run (default 0.7 divided by the number of runs). The rest is for what each
+#                   process allocates outside its JAX pool (CUDA context, CUDA graphs), about 0.5 GB or more per run.
 #
 # W&B groups: td-infonce-teleport-<data> and crl-teleport-<data>-<task set>. One-time setup: see
 # slurm/train_crl_teleport.sbatch.
@@ -66,8 +67,11 @@ export PYTHONUNBUFFERED=1
 export WANDB_MODE="${WANDB_MODE:-online}"
 export WANDB_BASE_URL="${WANDB_BASE_URL:-https://api.forge.coreweave.com}"
 source "$OGBENCH_DIR/slurm/wandb_login.sh"  # Fails the job early if WANDB_MODE=online and no key works.
-# Each run shares the GPU with the others.
-export XLA_PYTHON_CLIENT_MEM_FRACTION="${MEM_FRACTION:-$(python -c "print(round(0.9 / $num_runs, 3))")}"
+# Each run shares the GPU with the others. With 8 runs, pools of 0.9/8 left too little for the driver: XLA's CUDA
+# graphs failed to instantiate (RESOURCE_EXHAUSTED in jit_update). So keep 30% outside the pools and turn the graphs
+# (command buffers) off, which only costs a little launch overhead.
+export XLA_PYTHON_CLIENT_MEM_FRACTION="${MEM_FRACTION:-$(python -c "print(round(0.7 / $num_runs, 3))")}"
+export XLA_FLAGS="${XLA_FLAGS:+$XLA_FLAGS }--xla_gpu_enable_command_buffer="
 # wandb writes into tempfile.mkdtemp(); keep it on disk so offline runs survive the job.
 export TMPDIR="$OGBENCH_DIR/impls/exp/tmp/${SLURM_JOB_ID:-local}"
 mkdir -p "$TMPDIR"

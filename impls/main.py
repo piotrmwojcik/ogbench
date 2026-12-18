@@ -15,6 +15,7 @@ from ml_collections import config_flags
 from utils.datasets import Dataset, GCDataset, HGCDataset
 from utils.delphic import DelphicGCDataset, build_eval_set, delphic_metrics
 from utils.delphic_heatmap import HeatmapSet, MazeLayout, make_figure
+from utils.delphic_wm import DelphicWMDataset, delphic_wm_metrics
 from utils.env_utils import make_env_and_datasets
 from utils.evaluation import evaluate
 from utils.flax_utils import restore_agent, save_agent
@@ -298,6 +299,7 @@ def main(_):
         'GCDataset': GCDataset,
         'HGCDataset': HGCDataset,
         'DelphicGCDataset': DelphicGCDataset,
+        'DelphicWMDataset': DelphicWMDataset,
     }[config['dataset_class']]
     train_dataset = dataset_class(Dataset.create(**train_dataset), config)
     if val_dataset is not None:
@@ -355,7 +357,8 @@ def main(_):
         delphic_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'delphic.csv'))
         print('Delphic evaluation set:', {k: int(v.sum()) for k, v in delphic_eval[1].items()}, flush=True)
     heatmaps = None
-    if delphic_eval is not None and FLAGS.heatmap_interval > 0:
+    # The heatmaps read the scores of agents/delphic_crl.py.
+    if delphic_eval is not None and FLAGS.heatmap_interval > 0 and config['agent_name'] == 'delphic_crl':
         if hasattr(env.unwrapped, 'maze_map'):
             goals = [g for g in FLAGS.heatmap_goals.split(',') if g]
             heatmaps = HeatmapSet(val_dataset or train_dataset, MazeLayout(env), goals, FLAGS.heatmap_states)
@@ -383,7 +386,8 @@ def main(_):
 
         # Delphic uncertainty on the fixed evaluation set.
         if delphic_eval is not None and (i == 1 or i % FLAGS.delphic_interval == 0):
-            delphic_logs = delphic_metrics(agent, *delphic_eval)
+            metrics_fn = delphic_wm_metrics if config['agent_name'] == 'delphic_wm_crl' else delphic_metrics
+            delphic_logs = metrics_fn(agent, *delphic_eval)
             wandb.log(delphic_logs, step=i)
             delphic_logger.log(delphic_logs, step=i)
 

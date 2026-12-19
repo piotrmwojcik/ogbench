@@ -223,27 +223,34 @@ def logmeanexp(x, axis):
 
 
 def delphic_wm_metrics(agent, eval_batch, masks):
-    """Delphic-uncertainty metrics of a DelphicWMCRLAgent on the fixed evaluation set."""
-    data = jax.device_get(agent.delphic_scores(eval_batch, use_actor=False))
-    actor = jax.device_get(agent.delphic_scores(eval_batch, use_actor=True))
+    """Delphic-uncertainty metrics of a world-model agent (delphic_wm_crl or delphic_wm_pe) on the fixed evaluation
+    set. Agents without a policy (delphic_wm_pe) have no importance-weighted (delphic/) or actor (_actor) values."""
+    has_policy = getattr(agent, 'evaluate_in_env', True)
+    runs = [('', jax.device_get(agent.delphic_scores(eval_batch, use_actor=False)))]
+    if has_policy:
+        runs.append(('_actor', jax.device_get(agent.delphic_scores(eval_batch, use_actor=True))))
+    data = runs[0][1]
 
     metrics = {}
-    for prefix, res in (('', data), ('_actor', actor)):
+    for prefix, res in runs:
         # Paper (Sec. 5.1): posterior z, one-step importance ratio of the learned (CRL actor) policy.
-        metrics.update(summarize(res['is_var'], masks, f'delphic{prefix}'))
+        if 'is_var' in res:
+            metrics.update(summarize(res['is_var'], masks, f'delphic{prefix}'))
         # Paper (App. C): prior z, no ratio.
         metrics.update(summarize(res['prior_var'], masks, f'delphic_prior{prefix}'))
         # Variance over bootstrap heads, averaged over worlds.
         metrics.update(summarize(res['epistemic'], masks, f'epistemic{prefix}'))
         # Posterior z, no ratio: the worlds should agree here (all fit the same data).
         metrics.update(summarize(res['obs_var'], masks, f'observational{prefix}'))
-    for w in range(data['is_scores'].shape[0]):
+    for w in range(data['prior_scores'].shape[0]):
         metrics[f'world{w}/latent_dim'] = float(data['latent_dims'][w])
         for name, mask in masks.items():
             if mask.any():
-                metrics[f'world{w}/is_score_{name}'] = float(data['is_scores'][w][mask].mean())
                 metrics[f'world{w}/prior_score_{name}'] = float(data['prior_scores'][w][mask].mean())
-                metrics[f'world{w}/log_ratio_{name}'] = float(data['log_ratio'][w][mask].mean())
+                metrics[f'world{w}/obs_score_{name}'] = float(data['obs_scores'][w][mask].mean())
+                if 'is_scores' in data:
+                    metrics[f'world{w}/is_score_{name}'] = float(data['is_scores'][w][mask].mean())
+                    metrics[f'world{w}/log_ratio_{name}'] = float(data['log_ratio'][w][mask].mean())
     for name, mask in masks.items():
         if mask.any():
             metrics[f'crl/score_{name}'] = float(data['base'][mask].mean())

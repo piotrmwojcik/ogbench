@@ -157,8 +157,15 @@ class DelphicWMCRLAgent(flax.struct.PyTreeNode):
         obs, goals = batch['observations'], batch['value_goals']
         dist = self.crl.network.select('actor')(obs, goals)
         actions = jnp.clip(dist.mode(), -1, 1) if use_actor else batch['actions']
-        log_pi = dist.log_prob(actions)  # (B,)
-        base = jnp.mean(self.crl.network.select('critic')(obs, goals, actions), axis=0)  # CRL score, for reference.
+        res = self.world_scores(batch, actions, log_pi=dist.log_prob(actions))
+        res['base'] = jnp.mean(self.crl.network.select('critic')(obs, goals, actions), axis=0)  # CRL score.
+        return res
+
+    def world_scores(self, batch, actions, log_pi=None):
+        """Per-world log values of (s, a, g) under the world models, and their variances over worlds (traced inside
+        the jitted callers). Without log_pi (no learned policy) the importance-weighted values (is_*) are left out.
+        """
+        obs, goals = batch['observations'], batch['value_goals']
         psi = self.goal_reps(goals)  # (B, d)
         sqrt_d = jnp.sqrt(psi.shape[-1])
 
@@ -195,27 +202,33 @@ class DelphicWMCRLAgent(flax.struct.PyTreeNode):
 
             f_post, log_q_post, log_pi_b = jax.lax.map(at, z_post)  # (N, n_b, B), (N, B), (N, B)
             _, log_q_prior, _ = jax.lax.map(at, z_prior)
-            log_ratio = log_pi[None] - log_pi_b
-            return dict(
-                is_scores=logmeanexp(log_ratio + log_q_post, axis=0),
+            out = dict(
                 obs_scores=logmeanexp(log_q_post, axis=0),
                 prior_scores=logmeanexp(log_q_prior, axis=0),
                 epistemic=jnp.mean(jnp.var(f_post, axis=1), axis=0),
-                log_ratio=jnp.mean(log_ratio, axis=0),
             )
+            if log_pi is not None:
+                log_ratio = log_pi[None] - log_pi_b
+                out['is_scores'] = logmeanexp(log_ratio + log_q_post, axis=0)
+                out['log_ratio'] = jnp.mean(log_ratio, axis=0)
+            return out
 
         res = jax.vmap(one_world)(self.wm_params, self.z_mask, self.prior_log_std, eps_post, eps_prior)
-        return dict(
-            is_scores=res['is_scores'],
+        out = dict(
             prior_scores=res['prior_scores'],
-            log_ratio=res['log_ratio'],
-            is_var=jnp.var(res['is_scores'], axis=0),
+            obs_scores=res['obs_scores'],
             prior_var=jnp.var(res['prior_scores'], axis=0),
             obs_var=jnp.var(res['obs_scores'], axis=0),
             epistemic=jnp.mean(res['epistemic'], axis=0),
             latent_dims=jnp.sum(self.z_mask, axis=-1),
-            base=base,
         )
+        if log_pi is not None:
+            out.update(
+                is_scores=res['is_scores'],
+                log_ratio=res['log_ratio'],
+                is_var=jnp.var(res['is_scores'], axis=0),
+            )
+        return out
 
     @classmethod
     def create(cls, seed, ex_observations, ex_actions, config):

@@ -38,11 +38,11 @@ flags.DEFINE_integer('train_steps', 1000000, 'Number of training steps.')
 flags.DEFINE_integer('log_interval', 5000, 'Logging interval.')
 flags.DEFINE_integer('eval_interval', 100000, 'Evaluation interval.')
 flags.DEFINE_integer('save_interval', 1000000, 'Saving interval.')
-flags.DEFINE_integer('delphic_interval', 1000, 'Delphic-uncertainty logging interval (delphic_crl and delphic_wm_crl only).')
+flags.DEFINE_integer('delphic_interval', 1000, 'Delphic-uncertainty logging interval (delphic agents only).')
 flags.DEFINE_integer('delphic_eval_size', 256, 'Fixed evaluation tuples per subset for delphic monitoring.')
 flags.DEFINE_integer(
-    'heatmap_interval', 50000, 'Interval of the delphic disagreement heatmaps over the maze (delphic_crl and '
-    'delphic_wm_crl on locomaze only; also at the last step), logged to W&B as delphic/heatmap and saved in heatmaps/. 0 disables them.'
+    'heatmap_interval', 50000, 'Interval of the delphic disagreement heatmaps over the maze (delphic agents '
+    'on locomaze only; also at the last step), logged to W&B as delphic/heatmap and saved in heatmaps/. 0 disables them.'
 )
 flags.DEFINE_string('heatmap_goals', 'task2,shortcut3', 'Goal tasks of the fixed-goal heatmap rows (comma-separated).')
 flags.DEFINE_integer('heatmap_states', 30000, 'Validation states binned in the heatmaps.')
@@ -357,8 +357,8 @@ def main(_):
         delphic_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'delphic.csv'))
         print('Delphic evaluation set:', {k: int(v.sum()) for k, v in delphic_eval[1].items()}, flush=True)
     heatmaps = None
-    # The heatmaps read the scores of agents/delphic_crl.py and agents/delphic_wm_crl.py.
-    heatmap_agents = ('delphic_crl', 'delphic_wm_crl')
+    # The heatmaps read the scores of agents/delphic_crl.py, agents/delphic_wm_crl.py and agents/delphic_wm_pe.py.
+    heatmap_agents = ('delphic_crl', 'delphic_wm_crl', 'delphic_wm_pe')
     if delphic_eval is not None and FLAGS.heatmap_interval > 0 and config['agent_name'] in heatmap_agents:
         if hasattr(env.unwrapped, 'maze_map'):
             goals = [g for g in FLAGS.heatmap_goals.split(',') if g]
@@ -387,7 +387,8 @@ def main(_):
 
         # Delphic uncertainty on the fixed evaluation set.
         if delphic_eval is not None and (i == 1 or i % FLAGS.delphic_interval == 0):
-            metrics_fn = delphic_wm_metrics if config['agent_name'] == 'delphic_wm_crl' else delphic_metrics
+            world_model_agents = ('delphic_wm_crl', 'delphic_wm_pe')
+            metrics_fn = delphic_wm_metrics if config['agent_name'] in world_model_agents else delphic_metrics
             delphic_logs = metrics_fn(agent, *delphic_eval)
             wandb.log(delphic_logs, step=i)
             delphic_logger.log(delphic_logs, step=i)
@@ -396,8 +397,8 @@ def main(_):
         if heatmaps is not None and (i % FLAGS.heatmap_interval == 0 or i == FLAGS.train_steps):
             log_heatmaps(agent, heatmaps, config, i, heatmap_logger)
 
-        # Evaluate agent.
-        if i == 1 or i % FLAGS.eval_interval == 0:
+        # Evaluate agent (not agents without a policy, such as delphic_wm_pe).
+        if getattr(agent, 'evaluate_in_env', True) and (i == 1 or i % FLAGS.eval_interval == 0):
             eval_metrics = run_evaluation(agent, env, config)
             wandb.log(eval_metrics, step=i)
             eval_logger.log(eval_metrics, step=i)

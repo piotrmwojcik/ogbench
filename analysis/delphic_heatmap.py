@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""Plot where the Delphic CRL worlds disagree, as heatmaps over the maze, from a saved checkpoint (delphic_crl or
-delphic_wm_crl).
+"""Plot where the Delphic CRL worlds disagree, as heatmaps over the maze, from a saved checkpoint (delphic_crl,
+delphic_wm_crl or delphic_wm_pe).
 
 The same figure is logged to W&B during training (delphic/heatmap, every --heatmap_interval steps); this script
 makes it from a checkpoint, with any data, goals or resolution. What the panels show is described in
@@ -76,9 +76,10 @@ def main():
     with open(os.path.join(args.run_dir, 'flags.json')) as f:
         flags = json.load(f)
     config = to_tuples(flags['agent'])
-    dataset_classes = {'delphic_crl': DelphicGCDataset, 'delphic_wm_crl': DelphicWMDataset}
+    dataset_classes = {'delphic_crl': DelphicGCDataset, 'delphic_wm_crl': DelphicWMDataset,
+                       'delphic_wm_pe': DelphicWMDataset}
     if config['agent_name'] not in dataset_classes:
-        sys.exit(f"{args.run_dir} is a {config['agent_name']} run, not delphic_crl or delphic_wm_crl.")
+        sys.exit(f"{args.run_dir} is a {config['agent_name']} run, not one of {sorted(dataset_classes)}.")
     data_path = args.data or os.path.expanduser(f"~/.ogbench/data/{flags['env_name']}-val.npz")
     dataset_class = dataset_classes[config['agent_name']]
     dataset = dataset_class(Dataset.create(**load_dataset(data_path, compact_dataset=True)), config)

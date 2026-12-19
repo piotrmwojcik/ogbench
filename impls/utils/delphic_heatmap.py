@@ -12,6 +12,11 @@ Rows of the figure:
     difference under the prior.
   - one row per goal task: the actor's own action at every state towards that task's goal: counterfactual
     disagreement, the signed difference, and the CRL score f(s, pi(s, g), g).
+
+For agents/delphic_wm_crl.py (W world models with latent z, see utils/delphic_wm.py) the panels are those of
+make_wm_figure: the sd over worlds of S_w = log Q^pi_w with posterior z and the CRL actor's importance ratio (the
+paper's delphic uncertainty), with prior z, and with posterior z without the ratio (observational, 'data' row only),
+plus the sd over bootstrap heads (epistemic) and, in the goal rows, the CRL score.
 """
 
 import numpy as np
@@ -83,14 +88,23 @@ class HeatmapSet:
         idxs = np.concatenate([idxs, np.full(batch_size - n, idxs[-1])])
         state = np.random.get_state()
         np.random.seed(self.seed * 100003 + k)
+        # DelphicWMDataset draws its windows with its own generator: fix it per chunk too, and give the training
+        # windows their generator back afterwards. evaluation=True adds windows for all rows.
+        window_rng = getattr(self.dataset, 'window_rng', None)
+        if window_rng is not None:
+            self.dataset.window_rng = np.random.default_rng(self.seed * 100003 + k)
         try:
-            batch = self.dataset.sample(batch_size, idxs=idxs)
+            batch = self.dataset.sample(batch_size, idxs=idxs, evaluation=window_rng is not None)
         finally:
             np.random.set_state(state)
+            if window_rng is not None:
+                self.dataset.window_rng = window_rng
         return batch, n
 
     def compute(self, agent, batch_size=1024):
         """Per-state values: {'data': {...}, <goal task>: {...}}, each value with the state axis last."""
+        if agent.config['agent_name'] == 'delphic_wm_crl':
+            return self._compute_wm(agent, batch_size)
         out = {'data': [], **{g: [] for g in self.goal_obs}}
         for k in range((len(self.idxs) + batch_size - 1) // batch_size):
             batch, n = self._chunk(k, batch_size)
@@ -104,8 +118,33 @@ class HeatmapSet:
         return {name: {key: np.concatenate([c[key] for c in chunks], axis=-1) for key in chunks[0]}
                 for name, chunks in out.items()}
 
+    def _compute_wm(self, agent, batch_size):
+        """As compute, for agents/delphic_wm_crl.py (DelphicWMCRLAgent.delphic_scores):
+
+        'data': dataset actions, each state with its own future goal; per goal task: the CRL actor's action at every
+        state towards that goal. Values: is_var (posterior z, importance ratio of the CRL actor), prior_var (prior z),
+        obs_var (posterior z, no ratio; 'data' only), epistemic_var (over bootstrap heads, mean over worlds) and base
+        (the CRL score f(s, a, g)).
+        """
+        keys = ('is_var', 'prior_var', 'obs_var', 'epistemic', 'base')
+        out = {'data': [], **{g: [] for g in self.goal_obs}}
+        for k in range((len(self.idxs) + batch_size - 1) // batch_size):
+            batch, n = self._chunk(k, batch_size)
+            res = agent.delphic_scores(batch, use_actor=False)
+            out['data'].append({key: np.asarray(res[key])[:n] for key in keys})
+            for g, goal in self.goal_obs.items():
+                goal_batch = dict(batch, value_goals=np.broadcast_to(goal, batch['observations'].shape))
+                res = agent.delphic_scores(goal_batch, use_actor=True)
+                out[g].append({key: np.asarray(res[key])[:n] for key in keys if key != 'obs_var'})
+        values = {name: {key: np.concatenate([c[key] for c in chunks]) for key in chunks[0]}
+                  for name, chunks in out.items()}
+        for res in values.values():
+            res['epistemic_var'] = res.pop('epistemic')
+        return values
+
     def summary(self, values, near=1.5):
-        """Scalar summaries: mean sd over worlds near the black holes (within `near` cells) and elsewhere."""
+        """Scalar summaries: mean sd (over worlds, or over heads for epistemic_var) near the black holes (within
+        `near` cells) and elsewhere, for every *_var value."""
         layout = self.layout
         if len(layout.holes) == 0:
             return {}
@@ -113,9 +152,7 @@ class HeatmapSet:
         close = dist < near * layout.unit
         metrics = {}
         for name, res in values.items():
-            for belief in ('cf', 'obs'):
-                if f'{belief}_var' not in res:
-                    continue
+            for belief in [key[: -len('_var')] for key in res if key.endswith('_var')]:
                 sd = np.sqrt(np.maximum(res[f'{belief}_var'], 0))
                 prefix = f'{name}_{belief}'
                 metrics[f'{prefix}_sd_near_hole'] = float(sd[close].mean()) if close.any() else np.nan
@@ -170,17 +207,85 @@ def draw_panel(ax, layout, grid, title, cmap, norm, goal_xy=None, cbar_label='')
     cb.set_label(cbar_label, fontsize=7, color=TEXT2)
 
 
-def make_figure(hset, values, world_types, title='', bins_per_cell=4, min_count=5):
-    """The heatmap figure (matplotlib Figure; the caller closes it)."""
+def _pyplot():
     import sys
 
     import matplotlib
 
     if 'matplotlib.pyplot' not in sys.modules:
         matplotlib.use('Agg')  # No display on the cluster.
-    import matplotlib.colors as mcolors
     import matplotlib.pyplot as plt
 
+    return plt
+
+
+def _seq_norm(*grids):
+    import matplotlib.colors as mcolors
+
+    finite = np.concatenate([g[np.isfinite(g)] for g in grids])
+    top = np.percentile(finite, 99) if len(finite) else 1.0
+    return mcolors.Normalize(0, max(top, 1e-6))
+
+
+def make_wm_figure(hset, values, title='', bins_per_cell=4, min_count=5):
+    """Heatmap figure of agents/delphic_wm_crl.py (matplotlib Figure; the caller closes it).
+
+    Each panel bins the per-state sd over worlds of S_w = log Q^pi_w (or, for epistemic, the sd over bootstrap heads
+    of the score, averaged over worlds). Rows: 'data' (dataset actions, own future goal), then one per goal task (the
+    CRL actor's action towards that goal). The delphic panels of a row share one colour scale.
+    """
+    import matplotlib.colors as mcolors
+
+    plt = _pyplot()
+    layout = hset.layout
+    seq = plt.get_cmap('Blues')
+
+    def grid(v):
+        return layout.bin_mean(hset.xy, v, bins_per_cell, min_count)
+
+    def sd_grid(var):
+        return grid(np.sqrt(np.maximum(var, 0)))
+
+    sd_label = 'sd over worlds of log Q^pi_w'
+    names = list(values)
+    fig, axes = plt.subplots(len(names), 4, figsize=(20, 3.9 * len(names)), squeeze=False)
+    for ax, name in zip(axes, names):
+        res = values[name]
+        is_sd, prior_sd, epi_sd = sd_grid(res['is_var']), sd_grid(res['prior_var']), sd_grid(res['epistemic_var'])
+        if name == 'data':
+            goal, who = None, 'Dataset actions'
+            obs_sd = sd_grid(res['obs_var'])
+            norm = _seq_norm(is_sd, prior_sd, obs_sd)
+            draw_panel(ax[2], layout, obs_sd, f'{who}: observational (posterior z, no ratio)', seq, norm,
+                       cbar_label=sd_label)
+        else:
+            goal, who = layout.goals[name], f'Actor towards {name} goal'
+            norm = _seq_norm(is_sd, prior_sd)
+            base = grid(res['base'])
+            finite = base[np.isfinite(base)]
+            lo, hi = np.percentile(finite, [1, 99]) if len(finite) else (0.0, 1.0)
+            draw_panel(ax[2], layout, base, f'{who}: CRL score f(s, pi, g)', seq,
+                       mcolors.Normalize(lo, max(hi, lo + 1e-6)), goal_xy=goal, cbar_label='f')
+        draw_panel(ax[0], layout, is_sd, f'{who}: delphic (posterior z, ratio of the CRL actor)', seq, norm,
+                   goal_xy=goal, cbar_label=sd_label)
+        draw_panel(ax[1], layout, prior_sd, f'{who}: delphic (prior z)', seq, norm, goal_xy=goal,
+                   cbar_label=sd_label)
+        draw_panel(ax[3], layout, epi_sd, f'{who}: epistemic (bootstrap heads)', seq, _seq_norm(epi_sd),
+                   goal_xy=goal, cbar_label='sd over heads of f_{w,b}')
+    fig.suptitle(f'{title}{len(hset.idxs)} states, {bins_per_cell}x{bins_per_cell} bins per cell, '
+                 f'blank = fewer than {min_count} states', fontsize=10, color=TEXT)
+    fig.tight_layout()
+    return fig
+
+
+def make_figure(hset, values, world_types, title='', bins_per_cell=4, min_count=5):
+    """The heatmap figure (matplotlib Figure; the caller closes it)."""
+    if 'is_var' in values['data']:
+        return make_wm_figure(hset, values, title, bins_per_cell, min_count)
+
+    import matplotlib.colors as mcolors
+
+    plt = _pyplot()
     layout = hset.layout
     world_types, conf, unconf = world_indices(world_types)
     seq, div = plt.get_cmap('Blues'), plt.get_cmap('RdBu_r')
@@ -191,10 +296,7 @@ def make_figure(hset, values, world_types, title='', bins_per_cell=4, min_count=
     def sd_grid(var):
         return grid(np.sqrt(np.maximum(var, 0)))
 
-    def seq_norm(*grids):
-        finite = np.concatenate([g[np.isfinite(g)] for g in grids])
-        top = np.percentile(finite, 99) if len(finite) else 1.0
-        return mcolors.Normalize(0, max(top, 1e-6))
+    seq_norm = _seq_norm
 
     def div_norm(g):
         finite = np.abs(g[np.isfinite(g)])

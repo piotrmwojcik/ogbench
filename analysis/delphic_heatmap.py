@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""Plot where the Delphic CRL worlds disagree, as heatmaps over the maze, from a saved checkpoint.
+"""Plot where the Delphic CRL worlds disagree, as heatmaps over the maze, from a saved checkpoint (delphic_crl or
+delphic_wm_crl).
 
 The same figure is logged to W&B during training (delphic/heatmap, every --heatmap_interval steps); this script
 makes it from a checkpoint, with any data, goals or resolution. What the panels show is described in
@@ -67,6 +68,7 @@ def main():
     from agents import agents
     from utils.datasets import Dataset
     from utils.delphic import DelphicGCDataset
+    from utils.delphic_wm import DelphicWMDataset
     from utils.delphic_heatmap import HeatmapSet, MazeLayout, make_figure
     from utils.flax_utils import restore_agent
 
@@ -74,15 +76,17 @@ def main():
     with open(os.path.join(args.run_dir, 'flags.json')) as f:
         flags = json.load(f)
     config = to_tuples(flags['agent'])
-    if config['agent_name'] != 'delphic_crl':
-        sys.exit(f"{args.run_dir} is a {config['agent_name']} run, not delphic_crl.")
+    dataset_classes = {'delphic_crl': DelphicGCDataset, 'delphic_wm_crl': DelphicWMDataset}
+    if config['agent_name'] not in dataset_classes:
+        sys.exit(f"{args.run_dir} is a {config['agent_name']} run, not delphic_crl or delphic_wm_crl.")
     data_path = args.data or os.path.expanduser(f"~/.ogbench/data/{flags['env_name']}-val.npz")
-    dataset = DelphicGCDataset(Dataset.create(**load_dataset(data_path, compact_dataset=True)), config)
+    dataset_class = dataset_classes[config['agent_name']]
+    dataset = dataset_class(Dataset.create(**load_dataset(data_path, compact_dataset=True)), config)
     env = ogbench.make_env_and_datasets(flags['env_name'], env_only=True, task_set='all')
     layout = MazeLayout(env)
 
     ex = dataset.sample(1)
-    agent = agents['delphic_crl'].create(flags['seed'], ex['observations'], ex['actions'], config)
+    agent = agents[config['agent_name']].create(flags['seed'], ex['observations'], ex['actions'], config)
     agent = restore_agent(agent, args.run_dir, step)
 
     goals = [g for g in args.goals.split(',') if g]
@@ -93,7 +97,7 @@ def main():
     values = hset.compute(agent, batch_size=args.batch_size)
 
     run = os.path.basename(os.path.normpath(args.run_dir))
-    fig = make_figure(hset, values, config['world_types'], title=f'{run}, step {step}, {os.path.basename(data_path)}: ',
+    fig = make_figure(hset, values, config.get('world_types'), title=f'{run}, step {step}, {os.path.basename(data_path)}: ',
                       bins_per_cell=args.bins_per_cell, min_count=args.min_count)
     out = args.out or os.path.join(args.run_dir, f'delphic_heatmap_{step}.png')
     fig.savefig(out, dpi=140)
